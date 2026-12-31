@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Game UI Database - Screenshot Saver
 // @namespace    tampermonkey-scripts
-// @version      1.0.0
-// @description  Saves the open game's screenshots into one folder per section, with a CSV catalog of their tags. For personal reference only.
+// @version      1.1.0
+// @description  Saves the open game's screenshots as WebP into one folder per section, with a CSV catalog of their tags. For personal reference only.
 // @match        https://www.gameuidatabase.com/gameData.php*
 // @grant        none
 // @noframes
@@ -13,10 +13,22 @@
     'use strict';
 
     const downloadDelay = 800;
-    const catalogName = 'catalog.csv';
+    // About a third of the JPG at the same look. Animated GIFs and videos are saved as they are.
+    const webpQuality = 0.9;
+    const converted = ['jpg', 'jpeg', 'png'];
+    // The first catalog found in the chosen folder is the one that is updated. With none, the last is created.
+    const catalogs = [
+        {
+            name: 'catalogo.csv', image: 'immagine', video: 'video',
+            columns: ['percorso', 'gioco', 'anno', 'sezione', 'tag', 'tag_gioco', 'tipo', 'risoluzione', 'id', 'url'],
+        },
+        {
+            name: 'catalog.csv', image: 'image', video: 'video',
+            columns: ['path', 'game', 'year', 'section', 'tags', 'game_tags', 'type', 'resolution', 'id', 'url'],
+        },
+    ];
     // Excel expects semicolons in locales that use a decimal comma, such as Italian.
     const separator = ';';
-    const columns = ['path', 'game', 'year', 'section', 'tags', 'game_tags', 'type', 'resolution', 'id', 'url'];
     const logPrefix = '[Game UI Database - Screenshot Saver]';
 
     const clean = text => (text || '').replace(/\s+/g, ' ').trim();
@@ -87,14 +99,19 @@
         return match ? match[1].replace(/""/g, '"') : line.split(separator)[0];
     }
 
+    async function findCatalog(root) {
+        for (const catalog of catalogs) if (await alreadySaved(root, catalog.name)) return catalog;
+        return catalogs.at(-1);
+    }
+
     // Rows for the same path are replaced, so saving a game again adds no duplicates.
-    async function updateCatalog(root, rows) {
+    async function updateCatalog(root, catalog, rows) {
         if (!rows.length) return;
-        const handle = await root.getFileHandle(catalogName, { create: true });
+        const handle = await root.getFileHandle(catalog.name, { create: true });
         const previous = (await (await handle.getFile()).text()).replace(/^\uFEFF/, '');
         const updated = new Set(rows.map(row => row[0]));
         const kept = previous.split(/\r?\n/).slice(1).filter(line => line.trim() && !updated.has(firstCell(line)));
-        const lines = [columns, ...rows].map(row => row.map(toCell).join(separator));
+        const lines = [catalog.columns, ...rows].map(row => row.map(toCell).join(separator));
         lines.splice(1, 0, ...kept);
         const output = await handle.createWritable();
         await output.write('\uFEFF' + lines.join('\r\n') + '\r\n');
@@ -111,6 +128,18 @@
         }
     }
 
+    async function toWebp(blob) {
+        // Without the colour conversion the pixels keep the values of the file.
+        const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        canvas.getContext('2d').drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const result = await canvas.convertToBlob({ type: 'image/webp', quality: webpQuality });
+        // A browser that cannot write WebP answers with a PNG.
+        if (result.type !== 'image/webp') throw new Error('This browser cannot write WebP');
+        return result;
+    }
+
     class AccessRefusedError extends Error {}
 
     async function download(entry, folder, name, signal) {
@@ -121,7 +150,8 @@
             throw new AccessRefusedError(`the site refused the request (${response.status})`);
         }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const blob = await response.blob();
+        const original = await response.blob();
+        const blob = converted.includes(entry.extension) ? await toWebp(original) : original;
         const handle = await folder.getFileHandle(name, { create: true });
         const output = await handle.createWritable();
         await output.write(blob);
@@ -226,6 +256,7 @@
         refreshCounts();
 
         const game = readGame();
+        let catalog = catalogs.at(-1);
         const gameFolderName = safeName(game.title);
         const rows = [];
         let added = 0;
@@ -234,16 +265,23 @@
         let interruption = '';
 
         try {
+            catalog = await findCatalog(root);
             const gameFolder = await root.getDirectoryHandle(gameFolderName, { create: true });
             for (const [index, entry] of queue.entries()) {
                 if (signal.aborted) break;
                 status.textContent = `${index + 1} of ${queue.length}: ${entry.tags.join(', ') || entry.section}`;
                 const folderName = safeName(entry.section);
                 const fileId = safeName(String(entry.id).split('/').pop(), 40);
-                const fileName = `${safeName(entry.tags.join(' + ') || entry.section)} [${fileId}].${entry.extension}`;
+                const baseName = `${safeName(entry.tags.join(' + ') || entry.section)} [${fileId}]`;
+                const originalName = `${baseName}.${entry.extension}`;
+                let fileName = converted.includes(entry.extension) ? `${baseName}.webp` : originalName;
                 try {
                     const folder = await gameFolder.getDirectoryHandle(folderName, { create: true });
                     if (await alreadySaved(folder, fileName)) {
+                        skipped++;
+                    } else if (await alreadySaved(folder, originalName)) {
+                        // Saved by an older version and not converted yet.
+                        fileName = originalName;
                         skipped++;
                     } else {
                         await download(entry, folder, fileName, signal);
@@ -252,7 +290,7 @@
                     }
                     rows.push([
                         `${gameFolderName}/${folderName}/${fileName}`, game.title, game.year, entry.section,
-                        entry.tags.join(', '), game.tags.join(', '), entry.video ? 'video' : 'image',
+                        entry.tags.join(', '), game.tags.join(', '), entry.video ? catalog.video : catalog.image,
                         entry.resolution, entry.id, entry.url,
                     ]);
                 } catch (error) {
@@ -271,9 +309,9 @@
 
         let catalogWarning = '';
         try {
-            await updateCatalog(root, rows);
+            await updateCatalog(root, catalog, rows);
         } catch (error) {
-            catalogWarning = ` Catalog not updated: close ${catalogName} if it is open in Excel, then save again (files already saved are skipped).`;
+            catalogWarning = ` Catalog not updated: close ${catalog.name} if it is open in Excel, then save again (files already saved are skipped).`;
             console.warn(logPrefix, error);
         }
         const outcome = interruption ? `Interrupted: ${interruption}.` : signal.aborted ? 'Stopped.' : 'Done.';
